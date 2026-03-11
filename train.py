@@ -1,9 +1,10 @@
 """
 Autoresearch pretraining script. Single-device, single-file.
 Apple Silicon MLX port of karpathy/autoresearch.
-Usage: uv run train.py
+Usage: uv run train.py [--pattern SSSL|LSSS|SLSS|SSLS]
 """
 
+import argparse
 import gc
 import math
 import os
@@ -14,14 +15,40 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map
 
-from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, evaluate_bpb, make_dataloader
+from prepare import MAX_SEQ_LEN as DEFAULT_MAX_SEQ_LEN, Tokenizer, evaluate_bpb, make_dataloader
+
+# Default time budget (can be overridden via CLI)
+DEFAULT_TIME_BUDGET = 300
 
 os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+
+# Parse command line args
+parser = argparse.ArgumentParser(description="Autoresearch training")
+parser.add_argument("--pattern", type=str, default="SSSL",
+                    help="Window pattern for attention (S=short, L=long). Length must match depth.")
+parser.add_argument("--batch-size", type=int, default=65536,
+                    help="Total batch size in tokens (default 65536 = 2 << 16)")
+parser.add_argument("--depth", type=int, default=4,
+                    help="Number of transformer layers")
+parser.add_argument("--sequence-len", type=int, default=DEFAULT_MAX_SEQ_LEN,
+                    help="Training/eval sequence length")
+parser.add_argument("--short-window", type=int, default=None,
+                    help="Short attention window size (default: long_window // 2)")
+parser.add_argument("--long-window", type=int, default=None,
+                    help="Long attention window size (default: sequence_len)")
+parser.add_argument("--force-final-long", action=argparse.BooleanOptionalAction, default=True,
+                    help="Force the final layer to use the long window regardless of the literal pattern (default: true for backward compatibility)")
+parser.add_argument("--time-budget", type=int, default=DEFAULT_TIME_BUDGET,
+                    help=f"Training time budget in seconds (default {DEFAULT_TIME_BUDGET})")
+args = parser.parse_args()
 
 
 @dataclass
 class GPTConfig:
     sequence_len: int = 2048
+    short_window: int | None = None
+    long_window: int | None = None
+    force_final_long: bool = True
     vocab_size: int = 32768
     n_layer: int = 12
     n_head: int = 6
@@ -55,6 +82,18 @@ def create_sliding_window_mask(seq_len, window_size, dtype=mx.float32):
 
 def get_peak_memory_mb():
     return mx.get_peak_memory() / 1024 / 1024
+
+
+def describe_effective_pattern(window_sizes, short_window, long_window):
+    chars = []
+    for window_size in window_sizes:
+        if window_size == long_window:
+            chars.append("L")
+        elif window_size == short_window:
+            chars.append("S")
+        else:
+            chars.append("?")
+    return "".join(chars)
 
 
 class CausalSelfAttention(nn.Module):
@@ -171,14 +210,17 @@ class GPT(nn.Module):
     def _compute_window_sizes(self, config):
         pattern = config.window_pattern.upper()
         assert all(char in "SL" for char in pattern)
-        long_window = config.sequence_len
-        short_window = long_window // 2
+        long_window = config.long_window if config.long_window is not None else config.sequence_len
+        short_window = config.short_window if config.short_window is not None else long_window // 2
+        assert short_window > 0
+        assert long_window >= short_window
         char_to_window = {"L": long_window, "S": short_window}
         window_sizes = []
         for layer_idx in range(config.n_layer):
             char = pattern[layer_idx % len(pattern)]
             window_sizes.append(char_to_window[char])
-        window_sizes[-1] = long_window
+        if config.force_final_long and window_sizes:
+            window_sizes[-1] = long_window
         return window_sizes
 
     def _get_masks(self, seq_len):
@@ -358,10 +400,23 @@ class AdamW:
 # Model architecture
 ASPECT_RATIO = 64
 HEAD_DIM = 128
-WINDOW_PATTERN = "SSSL"
+WINDOW_PATTERN = args.pattern  # from CLI arg
+SEQUENCE_LEN = args.sequence_len
+LONG_WINDOW = args.long_window if args.long_window is not None else SEQUENCE_LEN
+SHORT_WINDOW = args.short_window if args.short_window is not None else LONG_WINDOW // 2
+FORCE_FINAL_LONG = args.force_final_long
+
+print(f"Requested window pattern: {WINDOW_PATTERN}")
+print(f"Sequence length: {SEQUENCE_LEN}")
+print(f"Short window: {SHORT_WINDOW}")
+print(f"Long window: {LONG_WINDOW}")
+print(f"Force final long: {FORCE_FINAL_LONG}")
+if LONG_WINDOW > SEQUENCE_LEN:
+    print(f"Note: long window {LONG_WINDOW} exceeds sequence length {SEQUENCE_LEN}; effective context is capped by sequence length during attention.")
 
 # v0.1: AdamW only. Muon port is future work.
-TOTAL_BATCH_SIZE = 2**16
+TOTAL_BATCH_SIZE = args.batch_size  # from CLI arg
+print(f"Total batch size: {TOTAL_BATCH_SIZE}")
 EMBEDDING_LR = 0.6
 UNEMBEDDING_LR = 0.004
 MATRIX_LR = 0.04
@@ -373,9 +428,11 @@ WARMDOWN_RATIO = 0.5
 FINAL_LR_FRAC = 0.0
 
 # Model size
-DEPTH = 4
+DEPTH = args.depth
+TIME_BUDGET = args.time_budget
+print(f"Depth: {DEPTH}")
 DEVICE_BATCH_SIZE = 16
-FINAL_EVAL_BATCH_SIZE = 256
+FINAL_EVAL_BATCH_SIZE = 32
 STARTUP_EXCLUDE_STEPS = 1
 
 
@@ -393,14 +450,17 @@ mx.random.seed(42)
 
 tokenizer = Tokenizer.from_directory()
 vocab_size = tokenizer.get_vocab_size()
-train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, "train")
+train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, SEQUENCE_LEN, "train")
 x, y, epoch = next(train_loader)
 t_data = time.time()
 print(f"Data/tokenizer loaded in {t_data - t_start:.1f}s")
 
 model_dim = ((DEPTH * ASPECT_RATIO + HEAD_DIM - 1) // HEAD_DIM) * HEAD_DIM
 config = GPTConfig(
-    sequence_len=MAX_SEQ_LEN,
+    sequence_len=SEQUENCE_LEN,
+    short_window=SHORT_WINDOW,
+    long_window=LONG_WINDOW,
+    force_final_long=FORCE_FINAL_LONG,
     vocab_size=vocab_size,
     n_layer=DEPTH,
     n_head=model_dim // HEAD_DIM,
@@ -410,11 +470,15 @@ config = GPTConfig(
 )
 
 model = GPT(config)
+effective_pattern = describe_effective_pattern(model.window_sizes, SHORT_WINDOW, LONG_WINDOW)
+print(f"Effective window pattern: {effective_pattern}")
+if effective_pattern != WINDOW_PATTERN:
+    print("Note: effective pattern differs from requested pattern.")
 model.init_weights()
 mx.eval(model.parameters())
 num_params = sum(param.size for _, param in tree_flatten(model.parameters()))
 
-tokens_per_fwdbwd = DEVICE_BATCH_SIZE * MAX_SEQ_LEN
+tokens_per_fwdbwd = DEVICE_BATCH_SIZE * SEQUENCE_LEN
 assert TOTAL_BATCH_SIZE % tokens_per_fwdbwd == 0
 grad_accum_steps = TOTAL_BATCH_SIZE // tokens_per_fwdbwd
 
@@ -507,7 +571,7 @@ print(f"Training completed in {t_train - t_compiled:.1f}s")
 total_tokens = step * TOTAL_BATCH_SIZE
 print("Starting final eval...")
 print(f"Final eval batch size: {FINAL_EVAL_BATCH_SIZE}")
-val_bpb = evaluate_bpb(model, tokenizer, FINAL_EVAL_BATCH_SIZE)
+val_bpb = evaluate_bpb(model, tokenizer, FINAL_EVAL_BATCH_SIZE, sequence_len=SEQUENCE_LEN)
 t_eval = time.time()
 print(f"Final eval completed in {t_eval - t_train:.1f}s")
 
