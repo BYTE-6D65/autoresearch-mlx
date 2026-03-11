@@ -317,17 +317,17 @@ def make_dataloader(tokenizer, batch_size, seq_len, split, buffer_size=1000):
         yield inputs, targets, epoch
 
 
-def evaluate_bpb(model, tokenizer, batch_size):
+def evaluate_bpb(model, tokenizer, batch_size, sequence_len=MAX_SEQ_LEN):
     """
     Bits per byte (BPB): vocab size-independent evaluation metric.
     Sums per-token cross-entropy (in nats), sums target byte lengths,
     then converts nats/byte to bits/byte. Special tokens (byte length 0)
     are excluded from both sums.
-    Uses fixed MAX_SEQ_LEN so results are comparable across configs.
+    Uses the requested sequence length so evaluation matches the active run.
     """
     token_bytes = get_token_bytes()
-    val_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "val")
-    steps = EVAL_TOKENS // (batch_size * MAX_SEQ_LEN)
+    val_loader = make_dataloader(tokenizer, batch_size, sequence_len, "val")
+    steps = EVAL_TOKENS // (batch_size * sequence_len)
     total_nats = 0.0
     total_bytes = 0
 

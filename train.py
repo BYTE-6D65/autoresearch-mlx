@@ -38,6 +38,22 @@ parser.add_argument("--long-window", type=int, default=None,
                     help="Long attention window size (default: sequence_len)")
 parser.add_argument("--force-final-long", action=argparse.BooleanOptionalAction, default=True,
                     help="Force the final layer to use the long window regardless of the literal pattern (default: true for backward compatibility)")
+parser.add_argument("--matrix-lr", type=float, default=None,
+                    help="Override matrix learning rate")
+parser.add_argument("--scalar-lr", type=float, default=None,
+                    help="Override scalar learning rate")
+parser.add_argument("--weight-decay", type=float, default=None,
+                    help="Override weight decay")
+parser.add_argument("--warmup-ratio", type=float, default=None,
+                    help="Override warmup ratio")
+parser.add_argument("--warmdown-ratio", type=float, default=None,
+                    help="Override warmdown ratio")
+parser.add_argument("--final-lr-frac", type=float, default=None,
+                    help="Override final learning-rate fraction after warmdown")
+parser.add_argument("--embedding-lr", type=float, default=None,
+                    help="Override embedding learning rate")
+parser.add_argument("--unembedding-lr", type=float, default=None,
+                    help="Override unembedding learning rate")
 parser.add_argument("--time-budget", type=int, default=DEFAULT_TIME_BUDGET,
                     help=f"Training time budget in seconds (default {DEFAULT_TIME_BUDGET})")
 args = parser.parse_args()
@@ -417,15 +433,23 @@ if LONG_WINDOW > SEQUENCE_LEN:
 # v0.1: AdamW only. Muon port is future work.
 TOTAL_BATCH_SIZE = args.batch_size  # from CLI arg
 print(f"Total batch size: {TOTAL_BATCH_SIZE}")
-EMBEDDING_LR = 0.6
-UNEMBEDDING_LR = 0.004
-MATRIX_LR = 0.04
-SCALAR_LR = 0.5
-WEIGHT_DECAY = 0.2
+EMBEDDING_LR = args.embedding_lr if args.embedding_lr is not None else 0.6
+UNEMBEDDING_LR = args.unembedding_lr if args.unembedding_lr is not None else 0.004
+MATRIX_LR = args.matrix_lr if args.matrix_lr is not None else 0.04
+SCALAR_LR = args.scalar_lr if args.scalar_lr is not None else 0.5
+WEIGHT_DECAY = args.weight_decay if args.weight_decay is not None else 0.2
 ADAM_BETAS = (0.8, 0.95)
-WARMUP_RATIO = 0.0
-WARMDOWN_RATIO = 0.5
-FINAL_LR_FRAC = 0.0
+WARMUP_RATIO = args.warmup_ratio if args.warmup_ratio is not None else 0.0
+WARMDOWN_RATIO = args.warmdown_ratio if args.warmdown_ratio is not None else 0.5
+FINAL_LR_FRAC = args.final_lr_frac if args.final_lr_frac is not None else 0.0
+print(f"Embedding LR: {EMBEDDING_LR}")
+print(f"Unembedding LR: {UNEMBEDDING_LR}")
+print(f"Matrix LR: {MATRIX_LR}")
+print(f"Scalar LR: {SCALAR_LR}")
+print(f"Weight decay: {WEIGHT_DECAY}")
+print(f"Warmup ratio: {WARMUP_RATIO}")
+print(f"Warmdown ratio: {WARMDOWN_RATIO}")
+print(f"Final LR frac: {FINAL_LR_FRAC}")
 
 # Model size
 DEPTH = args.depth
